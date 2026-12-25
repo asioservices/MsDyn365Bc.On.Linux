@@ -102,6 +102,19 @@ SUMMARY_LINE = re.compile(
 )
 NO_RESULTS_MARKER = "No test results were returned"
 UNSUPPORTED_MARKER = "Server does not support test running"
+# `al runtests` of a tool version the server refuses (al 18.0.37 against BC 29.1).
+# Every codeunit would get the same answer, so the run stops at the first one.
+VERSION_REFUSED_MARKER = "cannot be used with the specified server"
+VERSION_REFUSED_ERROR = (
+    "this `al` tool version is incompatible with this server — `al runtests` "
+    "refused it, so no codeunit can run on the cli transport"
+)
+
+# The first hub connection, before any test has run. A loaded runner can need
+# far more than the 15s a mid-run reconnect gets.
+HUB_CONNECT_ATTEMPTS = 3
+HUB_CONNECT_ATTEMPT_SECONDS = 60.0
+HUB_CONNECT_RETRY_PAUSE_SECONDS = 1.0
 
 
 def parse_range_spans(expr: str) -> list[tuple[int, int]]:
@@ -425,6 +438,10 @@ def run_codeunit(
         )
         return run
 
+    if rc != 0 and VERSION_REFUSED_MARKER in output and not run.results:
+        run.error = VERSION_REFUSED_ERROR
+        return run
+
     # Hard-error detection. `al runtests` exits 0 with "No test results were
     # returned" when the hub connection silently dies (or the codeunit has no
     # runnable tests) — for a codeunit we discovered as Subtype=Test that is
@@ -513,7 +530,6 @@ class _WebSocketClient:
 
     def connect(self) -> None:
         raw = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
-        raw.settimeout(None)
         if self.use_ssl:
             ctx = ssl.create_default_context()
             raw = ctx.wrap_socket(raw, server_hostname=self.host)
@@ -539,6 +555,7 @@ class _WebSocketClient:
         ).decode().encode()
         if expected not in head:
             raise ConnectionError("WebSocket handshake Sec-WebSocket-Accept mismatch")
+        self.sock.settimeout(None)  # upgraded: the reader thread blocks from here
         self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
         self._reader_thread.start()
 
@@ -699,22 +716,31 @@ def _hub_negotiate(hub_http_base: str, auth_header: str, timeout: float = 15.0) 
 
 
 def _hub_connect(
-    hub_http_base: str, ws_base: str, auth_header: str, company: str | None
+    hub_http_base: str, ws_base: str, auth_header: str, company: str | None,
+    attempt_timeout: float | None = None,
 ) -> tuple[_WebSocketClient, _SignalRHub]:
     """Negotiate, connect, SignalR-handshake, wait for HubConnected, then
     Initialize. Returns (ws, hub) ready for RunTests invocations.
 
     The HubConnected wait mirrors the required-callback gate documented for
     DebuggerHub; TestRunnerHub follows the same HubBasedService base class.
+
+    attempt_timeout bounds the whole attempt; without it each step gets 15s.
     """
-    token = _hub_negotiate(hub_http_base, auth_header)
+    end = None if attempt_timeout is None else time.monotonic() + attempt_timeout
+
+    def left() -> float:
+        return 15.0 if end is None else max(0.001, end - time.monotonic())
+
+    token = _hub_negotiate(hub_http_base, auth_header, timeout=left())
     ws_url = f"{ws_base}?id={urllib.parse.quote(token)}&Authentication={urllib.parse.quote(auth_header)}"
-    ws = _WebSocketClient(ws_url, headers={"Authorization": auth_header})
-    ws.connect()
-    hub = _SignalRHub(ws)
+    ws = _WebSocketClient(ws_url, headers={"Authorization": auth_header},
+                          connect_timeout=left())
     try:
-        hub.handshake()
-        connect_deadline = time.monotonic() + 15
+        ws.connect()
+        hub = _SignalRHub(ws)
+        hub.handshake(timeout=left())
+        connect_deadline = time.monotonic() + left()
         while True:
             remaining = connect_deadline - time.monotonic()
             if remaining <= 0:
@@ -730,7 +756,7 @@ def _hub_connect(
         hub.invoke("Initialize", [company or "", "", 0], invocation_id="init")
         # Wait for the type-3 completion ack for "init" (or RuntimeInitialized,
         # whichever arrives — either confirms the server accepted the call).
-        init_deadline = time.monotonic() + 15
+        init_deadline = time.monotonic() + left()
         while True:
             remaining = init_deadline - time.monotonic()
             if remaining <= 0:
@@ -845,9 +871,19 @@ def run_codeunits_via_hub(
     # guards against a server in a crash loop.
     reconnects_left = max(20, len(codeunits) // 4)
 
-    # Initial connection: exceptions propagate (no test has run yet — this
-    # is the window where --transport auto may fall back to cli).
-    ws, hub = _hub_connect(hub_http_base, ws_base, auth_header, company)
+    # Initial connection: retried, then exceptions propagate (no test has run
+    # yet — this is the window where --transport auto may fall back to cli).
+    for attempt in range(1, HUB_CONNECT_ATTEMPTS + 1):
+        budget = min(HUB_CONNECT_ATTEMPT_SECONDS, max(1.0, deadline - time.monotonic()))
+        try:
+            ws, hub = _hub_connect(hub_http_base, ws_base, auth_header, company,
+                                   attempt_timeout=budget)
+            break
+        except (ConnectionError, OSError, TimeoutError) as ex:
+            print(f"WARN: hub connection attempt {attempt}/{HUB_CONNECT_ATTEMPTS} failed ({ex})")
+            if attempt == HUB_CONNECT_ATTEMPTS or time.monotonic() >= deadline:
+                raise
+            time.sleep(HUB_CONNECT_RETRY_PAUSE_SECONDS)
 
     def reconnect() -> bool:
         """Close the dead connection and open a fresh one. Returns False
@@ -1145,7 +1181,7 @@ def main() -> int:
 
     def run_via_cli() -> list[CodeunitRun]:
         cli_runs: list[CodeunitRun] = []
-        for cuid in codeunits:
+        for index, cuid in enumerate(codeunits):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 print(f"ERROR: overall timeout ({args.timeout} min) reached — "
@@ -1184,6 +1220,10 @@ def main() -> int:
             if run.error:
                 print(f"    ERROR: {run.error}")
             cli_runs.append(run)
+            if run.error == VERSION_REFUSED_ERROR:
+                print(f"ERROR: stopping here — {len(codeunits) - index - 1} codeunit(s) not run")
+                return _abandon_remaining(cli_runs, codeunits, index + 1,
+                                          "not run: al tool version refused by the server")
         return cli_runs
 
     if args.transport in ("hub", "auto"):
